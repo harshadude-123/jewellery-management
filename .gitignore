@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Environment variables (never commit secrets)
+.env
+.env.*
+!.env.example
+
+# Private keys & service account credentials
+*.pem
+*.key
+*serviceAccount*.json
+*credentials*.json
+
+# Firebase local cache
+.firebase/
+firebase-debug.log
+firestore-debug.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db

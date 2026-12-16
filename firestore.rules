@@ -1,0 +1,345 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — JEWELLERY MANAGEMENT
+// ===============================================================
+//
+// Collection: managers/{uid}
+//   - uid: string (required, immutable, matches doc ID)
+//   - email: string (required, <= 254 chars)
+//   - fullName: string (required, 1..120 chars)
+//   - role: string (required, immutable, must be 'manager')
+//   - pinEnabled: bool (optional)
+//   - pinHash: string|null (optional, <= 256 chars)
+//   - pinSalt: string|null (optional, <= 256 chars)
+//   - shopSettings, billingSettings, orderSettings: map (optional)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+//
+// Collection: goldsmiths/{goldsmithId}
+//   - fullName: string (required, 1..120 chars)
+//   - authUid: string|null (optional, <= 128 chars)
+//   - status: string (optional, <= 40 chars)
+//   - specialisation, phone, email: string (optional, bounded)
+//   - createdAt: timestamp (optional/immutable), updatedAt: timestamp (optional)
+//
+// Collection: orders/{orderId}
+//   - orderId: string (required, 1..64 chars)
+//   - orderName: string (required, 1..200 chars)
+//   - customerName: string (required, 1..150 chars)
+//   - quantity: number (required, > 0)
+//   - appliedRatePerGram: number (required, >= 0)
+//   - finalAmount: number (required, >= 0)
+//   - advancePaid, remainingBalance: number (optional, >= 0)
+//   - orderStatus: string (required, <= 60 chars)
+//   - assignedGoldsmithUid: string|null (optional, <= 128 chars)
+//   - history: list (optional, <= 500 items)
+//   - createdAt: timestamp (immutable), updatedAt: timestamp
+//   - completedAt, deliveredAt: timestamp|null
+//
+// Collection: notifications/{notificationId}
+//   - type: string (required, 1..80 chars)
+//   - title: string (required, 1..200 chars)
+//   - message: string (required, 1..1000 chars)
+//   - orderId, orderDocId, goldsmithId, dedupeKey, targetManagerUid: string|null
+//   - isRead: bool (required)
+//   - isArchived: bool (required)
+//   - createdAt: timestamp (required, immutable)
+//
+// Collection: metalRates/{rateId}
+//   - metalType: string (required, 1..60 chars)
+//   - quality: string (required, 1..60 chars)
+//   - ratePerGram: number (required, >= 0)
+//   - unit: string (required, 1..16 chars)
+//   - updatedBy: string (required, 1..128 chars)
+//   - updatedAt: timestamp (required)
+//
+// Collection: activityLogs/{logId} (Immutable Audit Trail)
+//   - actionType: string (required, 1..80 chars)
+//   - description: string (required, 1..1000 chars)
+//   - entityId: string|null (optional, <= 128 chars)
+//   - entityType: string (required, 1..60 chars)
+//   - performedBy: string (required, matches request.auth.uid)
+//   - performedByName: string (required, 1..120 chars)
+//   - metadata: map (optional)
+//   - createdAt: timestamp (required)
+//
+// Collection: paymentRecords/{paymentId}
+//   - orderDocId: string (required, 1..128 chars)
+//   - orderId: string (required, 1..64 chars)
+//   - customerName: string (required, 1..150 chars)
+//   - amount: number (required, > 0)
+//   - method: string (required, 1..60 chars)
+//   - note: string (optional, <= 500 chars)
+//   - recordedBy: string (required, matches request.auth.uid, immutable)
+//   - recordedAt: timestamp (required, immutable)
+//
+// Collection: designGallery/{designId}
+//   - name: string (required, 1..150 chars)
+//   - category: string (required, 1..80 chars)
+//   - imageUrl: string (required, 1..900000 chars)
+//   - isCustom: bool (required)
+//   - createdBy: string (required, 1..128 chars)
+//   - createdAt: timestamp (required, immutable)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isManager() {
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/managers/$(request.auth.uid));
+    }
+
+    function isAssignedGoldsmith(orderData) {
+      return isAuthenticated() &&
+             orderData.assignedGoldsmithUid != null &&
+             orderData.assignedGoldsmithUid == request.auth.uid;
+    }
+
+    function isValidReqString(data, field, minLen, maxLen) {
+      return field in data &&
+             data[field] is string &&
+             data[field].size() >= minLen &&
+             data[field].size() <= maxLen;
+    }
+
+    function isValidOptString(data, field, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptNonNegNumber(data, field) {
+      return !(field in data) ||
+             (data[field] is number && data[field] >= 0);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidManagerFields(data) {
+      return isValidReqString(data, 'email', 3, 254) &&
+             isValidReqString(data, 'fullName', 1, 120) &&
+             (!('pinEnabled' in data) || data.pinEnabled is bool) &&
+             isValidOptString(data, 'pinHash', 256) &&
+             isValidOptString(data, 'pinSalt', 256) &&
+             (!('shopSettings' in data) || data.shopSettings is map) &&
+             (!('billingSettings' in data) || data.billingSettings is map) &&
+             (!('orderSettings' in data) || data.orderSettings is map) &&
+             (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidManagerCreate(data, uid) {
+      return data.uid == uid &&
+             data.role == 'manager' &&
+             isValidManagerFields(data) &&
+             (!('createdAt' in data) || data.createdAt is timestamp);
+    }
+
+    function isValidManagerUpdate(data, existing) {
+      return data.uid == existing.uid &&
+             data.role == existing.role &&
+             isValidManagerFields(data) &&
+             (!('createdAt' in existing) || data.createdAt == existing.createdAt);
+    }
+
+    function isValidGoldsmith(data) {
+      return isValidReqString(data, 'fullName', 1, 120) &&
+             isValidOptString(data, 'authUid', 128) &&
+             isValidOptString(data, 'status', 40) &&
+             isValidOptString(data, 'specialisation', 120) &&
+             isValidOptString(data, 'phone', 40) &&
+             isValidOptString(data, 'email', 254) &&
+             (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidOrderCreate(data) {
+      return isValidReqString(data, 'orderId', 1, 64) &&
+             isValidReqString(data, 'orderName', 1, 200) &&
+             isValidReqString(data, 'customerName', 1, 150) &&
+             isValidReqString(data, 'orderStatus', 1, 60) &&
+             data.quantity is number && data.quantity > 0 &&
+             data.appliedRatePerGram is number && data.appliedRatePerGram >= 0 &&
+             data.finalAmount is number && data.finalAmount >= 0 &&
+             isValidOptNonNegNumber(data, 'advancePaid') &&
+             isValidOptNonNegNumber(data, 'remainingBalance') &&
+             isValidOptString(data, 'assignedGoldsmithUid', 128) &&
+             isValidOptString(data, 'assignedGoldsmithId', 128) &&
+             isValidOptString(data, 'assignedGoldsmithName', 120) &&
+             isValidOptString(data, 'notes', 2000) &&
+             (!('history' in data) || (data.history is list && data.history.size() <= 500));
+    }
+
+    function isValidOrderManagerUpdate(data, existing) {
+      return (!('quantity' in data) || (data.quantity is number && data.quantity > 0)) &&
+             (!('appliedRatePerGram' in data) || (data.appliedRatePerGram is number && data.appliedRatePerGram >= 0)) &&
+             (!('finalAmount' in data) || (data.finalAmount is number && data.finalAmount >= 0)) &&
+             isValidOptNonNegNumber(data, 'advancePaid') &&
+             isValidOptNonNegNumber(data, 'remainingBalance') &&
+             isValidOptString(data, 'orderStatus', 60) &&
+             isValidOptString(data, 'assignedGoldsmithUid', 128) &&
+             isValidOptString(data, 'assignedGoldsmithId', 128) &&
+             isValidOptString(data, 'assignedGoldsmithName', 120) &&
+             isValidOptString(data, 'assignmentNote', 1000) &&
+             isValidOptString(data, 'notes', 2000) &&
+             (!('history' in data) || (data.history is list && data.history.size() <= 500)) &&
+             (!('createdAt' in existing) || data.createdAt == existing.createdAt);
+    }
+
+    function isValidGoldsmithOrderUpdate(data, existing) {
+      return data.diff(existing).affectedKeys().hasOnly(['orderStatus', 'updatedAt', 'completedAt', 'history']) &&
+             data.orderStatus in ['Assigned to Goldsmith', 'In Production', 'Completed'] &&
+             (!('history' in data) || (data.history is list && data.history.size() <= 500)) &&
+             data.updatedAt is timestamp &&
+             (!('completedAt' in data) || data.completedAt == null || data.completedAt is timestamp);
+    }
+
+    function isValidNotification(data) {
+      return isValidReqString(data, 'type', 1, 80) &&
+             isValidReqString(data, 'title', 1, 200) &&
+             isValidReqString(data, 'message', 1, 1000) &&
+             data.isRead is bool &&
+             data.isArchived is bool &&
+             isValidOptString(data, 'orderId', 64) &&
+             isValidOptString(data, 'orderDocId', 128) &&
+             isValidOptString(data, 'goldsmithId', 128) &&
+             isValidOptString(data, 'dedupeKey', 128) &&
+             isValidOptString(data, 'targetManagerUid', 128) &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidMetalRate(data) {
+      return isValidReqString(data, 'metalType', 1, 60) &&
+             isValidReqString(data, 'quality', 1, 60) &&
+             data.ratePerGram is number && data.ratePerGram >= 0 &&
+             isValidReqString(data, 'unit', 1, 16) &&
+             isValidReqString(data, 'updatedBy', 1, 128) &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return isValidReqString(data, 'actionType', 1, 80) &&
+             isValidReqString(data, 'description', 1, 1000) &&
+             isValidOptString(data, 'entityId', 128) &&
+             isValidReqString(data, 'entityType', 1, 60) &&
+             isValidReqString(data, 'performedBy', 1, 128) &&
+             data.performedBy == request.auth.uid &&
+             isValidReqString(data, 'performedByName', 1, 120) &&
+             (!('metadata' in data) || data.metadata is map) &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidPaymentRecord(data) {
+      return isValidReqString(data, 'orderDocId', 1, 128) &&
+             isValidReqString(data, 'orderId', 1, 64) &&
+             isValidReqString(data, 'customerName', 1, 150) &&
+             data.amount is number && data.amount > 0 &&
+             isValidReqString(data, 'method', 1, 60) &&
+             isValidOptString(data, 'note', 500) &&
+             isValidReqString(data, 'recordedBy', 1, 128) &&
+             data.recordedAt is timestamp;
+    }
+
+    function isValidDesignGallery(data) {
+      return isValidReqString(data, 'name', 1, 150) &&
+             isValidReqString(data, 'category', 1, 80) &&
+             isValidReqString(data, 'imageUrl', 1, 900000) &&
+             data.isCustom is bool &&
+             isValidReqString(data, 'createdBy', 1, 128) &&
+             data.createdAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /managers/{uid} {
+      allow read: if isAuthenticated() && request.auth.uid == uid;
+      allow create: if isAuthenticated() &&
+                       request.auth.uid == uid &&
+                       isValidManagerCreate(request.resource.data, uid);
+      allow update: if isAuthenticated() &&
+                       request.auth.uid == uid &&
+                       isValidManagerUpdate(request.resource.data, resource.data);
+      allow delete: if false;
+    }
+
+    match /goldsmiths/{goldsmithId} {
+      allow read: if isManager() ||
+                     (isAuthenticated() &&
+                      resource.data.authUid != null &&
+                      resource.data.authUid == request.auth.uid);
+      allow create: if isManager() && isValidGoldsmith(request.resource.data);
+      allow update: if isManager() &&
+                       isValidGoldsmith(request.resource.data) &&
+                       (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt);
+      allow delete: if isManager();
+    }
+
+    match /orders/{orderId} {
+      allow read: if isManager() || isAssignedGoldsmith(resource.data);
+      allow create: if isManager() && isValidOrderCreate(request.resource.data);
+      allow update: if (isManager() && isValidOrderManagerUpdate(request.resource.data, resource.data)) ||
+                       (isAssignedGoldsmith(resource.data) && isValidGoldsmithOrderUpdate(request.resource.data, resource.data));
+      allow delete: if isManager();
+    }
+
+    match /notifications/{notificationId} {
+      allow read: if isManager();
+      allow create: if isAuthenticated() && isValidNotification(request.resource.data);
+      allow update: if isManager() &&
+                       isValidNotification(request.resource.data) &&
+                       request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isManager();
+    }
+
+    match /metalRates/{rateId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isManager() && isValidMetalRate(request.resource.data);
+      allow delete: if isManager();
+    }
+
+    match /activityLogs/{logId} {
+      allow read: if isManager();
+      allow create: if isAuthenticated() && isValidActivityLog(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    match /paymentRecords/{paymentId} {
+      allow read: if isManager();
+      allow create: if isManager() &&
+                       isValidPaymentRecord(request.resource.data) &&
+                       request.resource.data.recordedBy == request.auth.uid;
+      allow update: if isManager() &&
+                       isValidPaymentRecord(request.resource.data) &&
+                       request.resource.data.recordedAt == resource.data.recordedAt &&
+                       request.resource.data.recordedBy == resource.data.recordedBy;
+      allow delete: if isManager();
+    }
+
+    match /designGallery/{designId} {
+      allow read: if isAuthenticated();
+      allow create: if isManager() && isValidDesignGallery(request.resource.data);
+      allow update: if isManager() &&
+                       isValidDesignGallery(request.resource.data) &&
+                       (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt);
+      allow delete: if isManager();
+    }
+
+    // Default deny all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
