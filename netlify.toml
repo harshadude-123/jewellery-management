@@ -1,0 +1,9 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  # Firebase web API keys are public by design (they ship in the browser bundle
+  # and are protected by Firebase Security Rules + authorized domains), so the
+  # inlined value must not fail Netlify's secret scanning.
+  SECRETS_SCAN_OMIT_KEYS = "VITE_FIREBASE_API_KEY"
